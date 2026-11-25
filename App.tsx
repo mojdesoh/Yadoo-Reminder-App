@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
+  Animated,
   Dimensions,
   Keyboard,
   KeyboardAvoidingView,
   Modal,
+  PanResponder,
   Platform,
   Pressable,
   ScrollView,
@@ -407,6 +409,45 @@ function ReminderRow({
   );
 }
 
+// Downward-swipe-to-dismiss for a bottom sheet. Only the drag handle (not the
+// whole sheet) is wired to the responder, so it never competes with a
+// ScrollView's own scroll gesture or with taps on the sheet's buttons/fields.
+// Crossing the distance/velocity threshold hands off to `onRequestDismiss`,
+// which decides what dismissing actually means (e.g. ask before discarding
+// edits); anything short of that just springs the handle back to rest.
+function useSwipeDownDismiss(onRequestDismiss: () => void) {
+  const translateY = useRef(new Animated.Value(0)).current;
+  const onRequestDismissRef = useRef(onRequestDismiss);
+  onRequestDismissRef.current = onRequestDismiss;
+
+  const springBack = () => {
+    Animated.spring(translateY, { toValue: 0, useNativeDriver: true, bounciness: 6 }).start();
+  };
+
+  const panResponder = useRef(
+    PanResponder.create({
+      onStartShouldSetPanResponder: () => true,
+      onMoveShouldSetPanResponder: (_evt, gesture) =>
+        gesture.dy > 6 && Math.abs(gesture.dy) > Math.abs(gesture.dx),
+      onPanResponderMove: (_evt, gesture) => {
+        if (gesture.dy > 0) translateY.setValue(gesture.dy);
+      },
+      onPanResponderRelease: (_evt, gesture) => {
+        const crossedThreshold = gesture.dy > 90 || gesture.vy > 1.2;
+        if (crossedThreshold) {
+          translateY.setValue(0);
+          onRequestDismissRef.current();
+        } else {
+          springBack();
+        }
+      },
+      onPanResponderTerminate: springBack,
+    })
+  ).current;
+
+  return { translateY, panHandlers: panResponder.panHandlers };
+}
+
 export default function App() {
   return (
     <GestureHandlerRootView style={{ flex: 1 }}>
@@ -447,6 +488,22 @@ function ReminderApp() {
     height: number;
   } | null>(null);
 
+  // Snapshot of the form's values as of the moment the sheet was opened (for
+  // a new reminder, that's just its defaults) — compared against the live
+  // field state to decide whether swipe-to-dismiss needs to confirm a discard.
+  const formBaselineRef = useRef<{
+    title: string;
+    startDate: number;
+    notificationTime: number;
+    intervalValue: string;
+    intervalUnit: IntervalUnit;
+    repeats: boolean;
+    tagColor: TagColor | null;
+  } | null>(null);
+
+  const editSheetSwipe = useSwipeDownDismiss(() => requestCloseEditModal());
+  const detailSheetSwipe = useSwipeDownDismiss(() => setDetailReminder(null));
+
   const loadReminders = useCallback(async () => {
     setReminders(await getReminders());
   }, []);
@@ -462,36 +519,107 @@ function ReminderApp() {
   }, [loadReminders]);
 
   function resetForm() {
-    setTitle('');
+    const defaults = {
+      title: '',
+      startDate: startOfDay(new Date()),
+      notificationTime: defaultNotificationTime(),
+      intervalValue: '7',
+      intervalUnit: 'day' as IntervalUnit,
+      repeats: true,
+      tagColor: null as TagColor | null,
+    };
+    setTitle(defaults.title);
     setTitleError(false);
-    setStartDate(startOfDay(new Date()));
-    setNotificationTime(defaultNotificationTime());
-    setIntervalValue('7');
+    setStartDate(defaults.startDate);
+    setNotificationTime(defaults.notificationTime);
+    setIntervalValue(defaults.intervalValue);
     setIntervalValueError(false);
-    setIntervalUnit('day');
-    setRepeats(true);
-    setTagColor(null);
+    setIntervalUnit(defaults.intervalUnit);
+    setRepeats(defaults.repeats);
+    setTagColor(defaults.tagColor);
+    return defaults;
   }
 
   function openAddModal() {
-    resetForm();
+    const defaults = resetForm();
     setEditingId(null);
     setModalVisible(true);
+    formBaselineRef.current = {
+      title: defaults.title,
+      startDate: defaults.startDate.getTime(),
+      notificationTime: defaults.notificationTime.getTime(),
+      intervalValue: defaults.intervalValue,
+      intervalUnit: defaults.intervalUnit,
+      repeats: defaults.repeats,
+      tagColor: defaults.tagColor,
+    };
   }
 
   function openEditModal(reminder: Reminder) {
     const anchor = new Date(reminder.startDate);
-    setTitle(reminder.title);
+    const values = {
+      title: reminder.title,
+      startDate: startOfDay(anchor),
+      notificationTime: anchor,
+      intervalValue: String(reminder.intervalValue),
+      intervalUnit: reminder.intervalUnit,
+      repeats: !!reminder.repeats,
+      tagColor: reminder.tagColor,
+    };
+    setTitle(values.title);
     setTitleError(false);
-    setStartDate(startOfDay(anchor));
-    setNotificationTime(anchor);
-    setIntervalValue(String(reminder.intervalValue));
+    setStartDate(values.startDate);
+    setNotificationTime(values.notificationTime);
+    setIntervalValue(values.intervalValue);
     setIntervalValueError(false);
-    setIntervalUnit(reminder.intervalUnit);
-    setRepeats(!!reminder.repeats);
-    setTagColor(reminder.tagColor);
+    setIntervalUnit(values.intervalUnit);
+    setRepeats(values.repeats);
+    setTagColor(values.tagColor);
     setEditingId(reminder.id);
     setModalVisible(true);
+    formBaselineRef.current = {
+      title: values.title,
+      startDate: values.startDate.getTime(),
+      notificationTime: values.notificationTime.getTime(),
+      intervalValue: values.intervalValue,
+      intervalUnit: values.intervalUnit,
+      repeats: values.repeats,
+      tagColor: values.tagColor,
+    };
+  }
+
+  function isFormDirty() {
+    const baseline = formBaselineRef.current;
+    if (!baseline) return false;
+    return (
+      title !== baseline.title ||
+      startDate.getTime() !== baseline.startDate ||
+      notificationTime.getTime() !== baseline.notificationTime ||
+      intervalValue !== baseline.intervalValue ||
+      intervalUnit !== baseline.intervalUnit ||
+      repeats !== baseline.repeats ||
+      tagColor !== baseline.tagColor
+    );
+  }
+
+  function closeEditModal() {
+    resetForm();
+    setEditingId(null);
+    setModalVisible(false);
+  }
+
+  // The swipe-down handle's dismiss request: a clean (unedited) form just
+  // closes, but a dirty one confirms first so a stray swipe never silently
+  // throws away changes.
+  function requestCloseEditModal() {
+    if (!isFormDirty()) {
+      closeEditModal();
+      return;
+    }
+    Alert.alert('Discard changes?', undefined, [
+      { text: 'Not sure', style: 'cancel' },
+      { text: 'Discard', style: 'destructive', onPress: closeEditModal },
+    ]);
   }
 
   async function handleSubmit() {
@@ -554,9 +682,7 @@ function ReminderApp() {
       );
     }
 
-    resetForm();
-    setEditingId(null);
-    setModalVisible(false);
+    closeEditModal();
     await loadReminders();
   }
 
@@ -667,11 +793,13 @@ function ReminderApp() {
           behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
           style={styles.modalOverlay}
         >
-          <ScrollView
-            style={styles.modalCard}
+          <View style={styles.sheetWrapper}>
+          <Animated.ScrollView
+            style={[styles.modalCard, { transform: [{ translateY: editSheetSwipe.translateY }] }]}
             contentContainerStyle={[styles.modalCardContent, { paddingBottom: insets.bottom + 20 }]}
             keyboardShouldPersistTaps="handled"
           >
+            <View style={styles.sheetHandleSpacer} />
             <Text style={styles.modalHeader}>
               {editingId !== null ? 'Edit Reminder' : 'New Reminder'}
             </Text>
@@ -791,14 +919,7 @@ function ReminderApp() {
             </Pressable>
 
             <View style={styles.modalActions}>
-              <Pressable
-                style={styles.secondaryButton}
-                onPress={() => {
-                  resetForm();
-                  setEditingId(null);
-                  setModalVisible(false);
-                }}
-              >
+              <Pressable style={styles.secondaryButton} onPress={closeEditModal}>
                 <Text>{editingId !== null ? 'Discard' : 'Cancel'}</Text>
               </Pressable>
               <Pressable style={styles.primaryButton} onPress={handleSubmit}>
@@ -807,7 +928,18 @@ function ReminderApp() {
                 </Text>
               </Pressable>
             </View>
-          </ScrollView>
+          </Animated.ScrollView>
+          <Animated.View
+            style={[
+              styles.sheetHandleRow,
+              styles.sheetHandleRowOverlay,
+              { transform: [{ translateY: editSheetSwipe.translateY }] },
+            ]}
+            {...editSheetSwipe.panHandlers}
+          >
+            <View style={styles.sheetHandleBar} />
+          </Animated.View>
+          </View>
         </KeyboardAvoidingView>
       </Modal>
 
@@ -863,11 +995,17 @@ function ReminderApp() {
 
       <Modal visible={detailReminder !== null} animationType="slide" transparent>
         <Pressable style={styles.modalOverlay} onPress={() => setDetailReminder(null)}>
-          <Pressable
-            style={[styles.modalCard, styles.modalCardContent, { paddingBottom: insets.bottom + 20 }]}
-            onPress={() => {}}
+          <Animated.View
+            style={[styles.modalCard, { transform: [{ translateY: detailSheetSwipe.translateY }] }]}
           >
-            {detailReminder && (
+            <View style={styles.sheetHandleRow} {...detailSheetSwipe.panHandlers}>
+              <View style={styles.sheetHandleBar} />
+            </View>
+            <Pressable
+              style={[styles.modalCardContent, { paddingBottom: insets.bottom + 20 }]}
+              onPress={() => {}}
+            >
+              {detailReminder && (
               <>
                 <Text style={styles.modalHeader}>{detailReminder.title}</Text>
 
@@ -911,7 +1049,8 @@ function ReminderApp() {
                 </View>
               </>
             )}
-          </Pressable>
+            </Pressable>
+          </Animated.View>
         </Pressable>
       </Modal>
     </View>
@@ -1036,6 +1175,28 @@ const styles = StyleSheet.create({
   },
   modalCardContent: {
     padding: 20,
+  },
+  sheetWrapper: {
+    width: '100%',
+  },
+  sheetHandleRow: {
+    paddingVertical: 10,
+    alignItems: 'center',
+  },
+  sheetHandleRowOverlay: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+  },
+  sheetHandleBar: {
+    width: 36,
+    height: 5,
+    borderRadius: 2.5,
+    backgroundColor: '#ccc',
+  },
+  sheetHandleSpacer: {
+    height: 24,
   },
   modalHeader: {
     fontSize: 20,
