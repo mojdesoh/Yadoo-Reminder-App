@@ -39,17 +39,22 @@ import {
   TagColor,
   deleteReminder,
   getReminders,
+  getSetting,
   initDb,
   insertReminder,
+  setSetting,
   updateReminder,
   updateReminderOrder,
 } from './lib/db';
 import {
+  DEFAULT_NOTIFICATION_SOUND_ID,
+  NOTIFICATION_SOUNDS,
   androidChannelSetup,
   cancelNotification,
   computeNextDueDate,
   requestNotificationPermissions,
   scheduleReminderNotifications,
+  scheduleTestNotification,
 } from './lib/notifications';
 
 function startOfDay(date: Date): Date {
@@ -113,6 +118,8 @@ const TAG_COLORS: { key: TagColor; label: string; hex: string }[] = [
 const TAG_COLOR_DROPDOWN_ITEM_HEIGHT = 52;
 // +1 for the "None" option, which isn't in TAG_COLORS itself; +16 for the list's own vertical padding.
 const TAG_COLOR_DROPDOWN_HEIGHT = (TAG_COLORS.length + 1) * TAG_COLOR_DROPDOWN_ITEM_HEIGHT + 16;
+
+const SOUND_DROPDOWN_HEIGHT = NOTIFICATION_SOUNDS.length * TAG_COLOR_DROPDOWN_ITEM_HEIGHT + 16;
 
 function tagColorLabel(tagColor: TagColor | null): string {
   return TAG_COLORS.find((c) => c.key === tagColor)?.label ?? 'None';
@@ -462,7 +469,16 @@ function ReminderApp() {
   const insets = useSafeAreaInsets();
   const [reminders, setReminders] = useState<Reminder[]>([]);
   const [ready, setReady] = useState(false);
-  const [view, setView] = useState<'list' | 'calendar'>('list');
+  const [view, setView] = useState<'list' | 'calendar' | 'settings'>('list');
+  const [notificationSoundId, setNotificationSoundId] = useState(DEFAULT_NOTIFICATION_SOUND_ID);
+  const soundFieldRef = useRef<View>(null);
+  const [soundDropdownOpen, setSoundDropdownOpen] = useState(false);
+  const [soundDropdownLayout, setSoundDropdownLayout] = useState<{
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+  } | null>(null);
   const [modalVisible, setModalVisible] = useState(false);
   const [detailReminder, setDetailReminder] = useState<Reminder | null>(null);
   const [editingId, setEditingId] = useState<number | null>(null);
@@ -511,8 +527,10 @@ function ReminderApp() {
   useEffect(() => {
     (async () => {
       await initDb();
-      androidChannelSetup();
+      await androidChannelSetup();
       await requestNotificationPermissions();
+      const savedSoundId = await getSetting('notificationSound');
+      if (savedSoundId) setNotificationSoundId(savedSoundId);
       await loadReminders();
       setReady(true);
     })();
@@ -647,7 +665,8 @@ function ReminderApp() {
         title.trim(),
         firstDueDate,
         intervalDays,
-        repeats
+        repeats,
+        notificationSoundId
       );
       await updateReminder(
         editingId,
@@ -666,7 +685,8 @@ function ReminderApp() {
         title.trim(),
         firstDueDate,
         intervalDays,
-        repeats
+        repeats,
+        notificationSoundId
       );
       await insertReminder(
         title.trim(),
@@ -684,6 +704,43 @@ function ReminderApp() {
 
     closeEditModal();
     await loadReminders();
+  }
+
+  // Changing the notification sound re-schedules every existing reminder's
+  // pending notifications onto the new sound's channel, so the change is felt
+  // immediately rather than only on the next edit of each reminder.
+  async function changeNotificationSound(soundId: string) {
+    setNotificationSoundId(soundId);
+    await setSetting('notificationSound', soundId);
+
+    const now = new Date();
+    for (const reminder of reminders) {
+      await cancelNotification(reminder.notificationId);
+      await cancelNotification(reminder.repeatingNotificationId);
+      const anchor = new Date(reminder.startDate);
+      const firstDueDate = reminder.repeats ? computeNextDueDate(anchor, reminder.intervalDays, now) : anchor;
+      const { notificationId, repeatingNotificationId } = await scheduleReminderNotifications(
+        reminder.title,
+        firstDueDate,
+        reminder.intervalDays,
+        !!reminder.repeats,
+        soundId
+      );
+      await updateReminder(
+        reminder.id,
+        reminder.title,
+        reminder.startDate,
+        reminder.intervalValue,
+        reminder.intervalUnit,
+        reminder.intervalDays,
+        !!reminder.repeats,
+        notificationId,
+        repeatingNotificationId,
+        reminder.tagColor
+      );
+    }
+    await loadReminders();
+    await scheduleTestNotification(soundId);
   }
 
   function handleDelete(reminder: Reminder) {
@@ -731,17 +788,53 @@ function ReminderApp() {
     <View style={styles.container}>
       <StatusBar style="auto" />
       <View style={styles.topRow}>
-        <Text style={styles.header}>{view === 'list' ? 'Reminders' : 'Calendar'}</Text>
-        <Pressable
-          onPress={() => setView(view === 'list' ? 'calendar' : 'list')}
-          hitSlop={12}
-          style={styles.calendarToggle}
-        >
-          <Ionicons name={view === 'list' ? 'calendar-outline' : 'list-outline'} size={26} color="#2f6fed" />
-        </Pressable>
+        <Text style={styles.header}>
+          {view === 'list' ? 'Reminders' : view === 'calendar' ? 'Calendar' : 'Settings'}
+        </Text>
+        <View style={styles.headerIcons}>
+          {view === 'settings' ? (
+            <Pressable onPress={() => setView('list')} hitSlop={12} style={styles.headerIconButton}>
+              <Ionicons name="arrow-back-outline" size={26} color="#2f6fed" />
+            </Pressable>
+          ) : (
+            <>
+              <Pressable
+                onPress={() => setView(view === 'list' ? 'calendar' : 'list')}
+                hitSlop={12}
+                style={styles.headerIconButton}
+              >
+                <Ionicons name={view === 'list' ? 'calendar-outline' : 'list-outline'} size={26} color="#2f6fed" />
+              </Pressable>
+              <Pressable onPress={() => setView('settings')} hitSlop={12} style={styles.headerIconButton}>
+                <Ionicons name="settings-outline" size={26} color="#2f6fed" />
+              </Pressable>
+            </>
+          )}
+        </View>
       </View>
 
-      {view === 'calendar' ? (
+      {view === 'settings' ? (
+        <View style={styles.settingsContainer}>
+          <View style={styles.detailRow}>
+            <Text style={styles.detailLabel}>Notification sound</Text>
+            <Pressable
+              ref={soundFieldRef}
+              style={styles.input}
+              onPress={() => {
+                soundFieldRef.current?.measureInWindow((x, y, width, height) => {
+                  setSoundDropdownLayout({ x, y, width, height });
+                  setSoundDropdownOpen(true);
+                });
+              }}
+            >
+              <View style={styles.tagColorTriggerRow}>
+                <Text>{NOTIFICATION_SOUNDS.find((s) => s.id === notificationSoundId)?.label}</Text>
+                <Ionicons name="chevron-down" size={18} color="#666" />
+              </View>
+            </Pressable>
+          </View>
+        </View>
+      ) : view === 'calendar' ? (
         <CalendarView reminders={reminders} now={now} />
       ) : (
         <>
@@ -993,6 +1086,50 @@ function ReminderApp() {
         </Pressable>
       </Modal>
 
+      <Modal
+        visible={soundDropdownOpen}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setSoundDropdownOpen(false)}
+      >
+        <Pressable style={styles.tagColorDropdownBackdrop} onPress={() => setSoundDropdownOpen(false)}>
+          {soundDropdownLayout && (() => {
+            const screenHeight = Dimensions.get('window').height;
+            const spaceBelow = screenHeight - (soundDropdownLayout.y + soundDropdownLayout.height);
+            const openUpward = spaceBelow < SOUND_DROPDOWN_HEIGHT;
+            const top = openUpward
+              ? soundDropdownLayout.y - SOUND_DROPDOWN_HEIGHT - 4
+              : soundDropdownLayout.y + soundDropdownLayout.height + 4;
+            return (
+              <View
+                style={[
+                  styles.tagColorDropdownList,
+                  { left: soundDropdownLayout.x, width: soundDropdownLayout.width, top },
+                ]}
+              >
+                {NOTIFICATION_SOUNDS.map((option) => (
+                  <Pressable
+                    key={option.id}
+                    style={styles.tagColorDropdownItem}
+                    onPress={() => {
+                      setSoundDropdownOpen(false);
+                      changeNotificationSound(option.id);
+                    }}
+                  >
+                    <Ionicons
+                      name={option.id === notificationSoundId ? 'volume-high' : 'volume-medium-outline'}
+                      size={20}
+                      color="#2f6fed"
+                    />
+                    <Text style={styles.tagColorDropdownItemText}>{option.label}</Text>
+                  </Pressable>
+                ))}
+              </View>
+            );
+          })()}
+        </Pressable>
+      </Modal>
+
       <Modal visible={detailReminder !== null} animationType="slide" transparent>
         <Pressable style={styles.modalOverlay} onPress={() => setDetailReminder(null)}>
           <Animated.View
@@ -1074,8 +1211,16 @@ const styles = StyleSheet.create({
     fontSize: 28,
     fontWeight: '700',
   },
-  calendarToggle: {
+  headerIcons: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 16,
+  },
+  headerIconButton: {
     padding: 4,
+  },
+  settingsContainer: {
+    paddingTop: 8,
   },
   searchRow: {
     flexDirection: 'row',
