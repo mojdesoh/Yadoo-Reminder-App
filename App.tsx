@@ -32,6 +32,8 @@ import {
   SafeAreaProvider,
   useSafeAreaInsets,
 } from 'react-native-safe-area-context';
+import { setAudioModeAsync, useAudioPlayer } from 'expo-audio';
+import { getRingerMode } from './modules/ringer-mode';
 
 import {
   IntervalUnit,
@@ -120,6 +122,13 @@ const TAG_COLOR_DROPDOWN_ITEM_HEIGHT = 52;
 const TAG_COLOR_DROPDOWN_HEIGHT = (TAG_COLORS.length + 1) * TAG_COLOR_DROPDOWN_ITEM_HEIGHT + 16;
 
 const SOUND_DROPDOWN_HEIGHT = NOTIFICATION_SOUNDS.length * TAG_COLOR_DROPDOWN_ITEM_HEIGHT + 16;
+
+// 5 discrete levels the volume slider snaps to — this only ever affects the
+// in-app preview sound, never a real delivered notification: the OS owns
+// that volume (its own notification-volume setting, same for every app), so
+// there's no API that lets one app play its notifications louder or quieter
+// than that.
+const VOLUME_LEVELS = [0.2, 0.4, 0.6, 0.8, 1.0];
 
 function tagColorLabel(tagColor: TagColor | null): string {
   return TAG_COLORS.find((c) => c.key === tagColor)?.label ?? 'None';
@@ -455,6 +464,52 @@ function useSwipeDownDismiss(onRequestDismiss: () => void) {
   return { translateY, panHandlers: panResponder.panHandlers };
 }
 
+// A minimal horizontal slider snapped to `levelCount` evenly spaced stops.
+// Tracks the touch's x position relative to its own width (measured via
+// onLayout) rather than a drag delta, so a single tap anywhere on the track
+// also jumps straight to that level, not just a drag from the thumb.
+function VolumeSlider({
+  levelIndex,
+  levelCount,
+  onChangeLevel,
+}: {
+  levelIndex: number;
+  levelCount: number;
+  onChangeLevel: (index: number) => void;
+}) {
+  const [trackWidth, setTrackWidth] = useState(0);
+
+  const updateFromXRef = useRef((_x: number) => {});
+  updateFromXRef.current = (x: number) => {
+    if (trackWidth <= 0) return;
+    const fraction = Math.max(0, Math.min(1, x / trackWidth));
+    const index = Math.round(fraction * (levelCount - 1));
+    if (index !== levelIndex) onChangeLevel(index);
+  };
+
+  const panResponder = useRef(
+    PanResponder.create({
+      onStartShouldSetPanResponder: () => true,
+      onPanResponderGrant: (evt) => updateFromXRef.current(evt.nativeEvent.locationX),
+      onPanResponderMove: (evt) => updateFromXRef.current(evt.nativeEvent.locationX),
+    })
+  ).current;
+
+  const thumbSize = 24;
+  const thumbLeft = trackWidth > 0 ? (levelIndex / (levelCount - 1)) * trackWidth - thumbSize / 2 : -thumbSize / 2;
+
+  return (
+    <View
+      style={styles.volumeTrack}
+      onLayout={(e) => setTrackWidth(e.nativeEvent.layout.width)}
+      {...panResponder.panHandlers}
+    >
+      <View style={styles.volumeTrackFill} />
+      <View style={[styles.volumeThumb, { left: thumbLeft }]} />
+    </View>
+  );
+}
+
 export default function App() {
   return (
     <GestureHandlerRootView style={{ flex: 1 }}>
@@ -479,6 +534,17 @@ function ReminderApp() {
     width: number;
     height: number;
   } | null>(null);
+  const [volumeLevelIndex, setVolumeLevelIndex] = useState(VOLUME_LEVELS.length - 1);
+  // One player per bundled sound, loaded once up front — lets the volume
+  // slider preview whichever sound is currently selected without juggling
+  // hooks conditionally (every player is cheap; only one ever actually plays).
+  const soundPlayers: Record<string, ReturnType<typeof useAudioPlayer>> = {
+    chime: useAudioPlayer(require('./assets/sounds/chime.wav')),
+    bell: useAudioPlayer(require('./assets/sounds/bell.wav')),
+    ping: useAudioPlayer(require('./assets/sounds/ping.wav')),
+    marimba: useAudioPlayer(require('./assets/sounds/marimba.wav')),
+    alert: useAudioPlayer(require('./assets/sounds/alert.wav')),
+  };
   const [modalVisible, setModalVisible] = useState(false);
   const [detailReminder, setDetailReminder] = useState<Reminder | null>(null);
   const [editingId, setEditingId] = useState<number | null>(null);
@@ -529,8 +595,11 @@ function ReminderApp() {
       await initDb();
       await androidChannelSetup();
       await requestNotificationPermissions();
+      await setAudioModeAsync({ playsInSilentMode: false });
       const savedSoundId = await getSetting('notificationSound');
       if (savedSoundId) setNotificationSoundId(savedSoundId);
+      const savedVolumeIndex = await getSetting('notificationVolume');
+      if (savedVolumeIndex) setVolumeLevelIndex(Number(savedVolumeIndex));
       await loadReminders();
       setReady(true);
     })();
@@ -743,6 +812,24 @@ function ReminderApp() {
     await scheduleTestNotification(soundId);
   }
 
+  // Preview-only: plays the currently selected notification sound locally at
+  // the dragged level so the slider is felt immediately. Gated on the native
+  // ringer-mode check (modules/ringer-mode) rather than expo-audio's own
+  // playsInSilentMode flag, which — confirmed by testing — does not actually
+  // suppress playback when Android's ringer is silenced or vibrating. Real
+  // reminders still always play at the OS's own notification volume, which
+  // no app can override.
+  function previewVolumeChange(index: number) {
+    setVolumeLevelIndex(index);
+    setSetting('notificationVolume', String(index));
+    const player = soundPlayers[notificationSoundId];
+    if (player && getRingerMode() === 'normal') {
+      player.volume = VOLUME_LEVELS[index];
+      player.seekTo(0);
+      player.play();
+    }
+  }
+
   function handleDelete(reminder: Reminder) {
     Alert.alert(
       'Are you sure to delete this reminder?',
@@ -832,6 +919,18 @@ function ReminderApp() {
                 <Ionicons name="chevron-down" size={18} color="#666" />
               </View>
             </Pressable>
+          </View>
+
+          <View style={[styles.detailRow, styles.detailRowLast]}>
+            <View style={styles.volumeHeaderRow}>
+              <Text style={styles.detailLabel}>Volume</Text>
+              <Text style={styles.detailLabel}>{Math.round(VOLUME_LEVELS[volumeLevelIndex] * 100)}%</Text>
+            </View>
+            <VolumeSlider
+              levelIndex={volumeLevelIndex}
+              levelCount={VOLUME_LEVELS.length}
+              onChangeLevel={previewVolumeChange}
+            />
           </View>
         </View>
       ) : view === 'calendar' ? (
@@ -1221,6 +1320,33 @@ const styles = StyleSheet.create({
   },
   settingsContainer: {
     paddingTop: 8,
+  },
+  volumeHeaderRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    marginBottom: 6,
+  },
+  volumeTrack: {
+    height: 32,
+    justifyContent: 'center',
+  },
+  volumeTrackFill: {
+    height: 4,
+    borderRadius: 2,
+    backgroundColor: '#ccc',
+  },
+  volumeThumb: {
+    position: 'absolute',
+    top: 4,
+    width: 24,
+    height: 24,
+    borderRadius: 12,
+    backgroundColor: '#2f6fed',
+    elevation: 2,
+    shadowColor: '#000',
+    shadowOpacity: 0.2,
+    shadowRadius: 3,
+    shadowOffset: { width: 0, height: 1 },
   },
   searchRow: {
     flexDirection: 'row',

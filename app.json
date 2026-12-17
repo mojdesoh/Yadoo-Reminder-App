@@ -36,6 +36,13 @@
             "./assets/sounds/alert.wav"
           ]
         }
+      ],
+      [
+        "expo-audio",
+        {
+          "microphonePermission": false,
+          "recordAudioAndroid": false
+        }
       ]
     ]
   }
